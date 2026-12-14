@@ -61,7 +61,18 @@ class HFTorchCaptureBackend(CaptureBackend):
         layers = find_decoder_layers(model)
         n_layer = len(layers)
         n_embd = get_hidden_size(model)
-        n_points = 2 * n_layer + 1
+        cfg_obj = getattr(model, "config", None)
+        text_cfg_obj = getattr(cfg_obj, "text_config", None)
+        n_loops = max(
+            1,
+            int(
+                getattr(text_cfg_obj, "num_loops", 0)
+                or getattr(cfg_obj, "num_loops", 0)
+                or 1
+            ),
+        )
+        n_logical = n_layer * n_loops
+        n_points = 2 * n_logical + 1
 
         bsz_run = (
             self.batch_size
@@ -77,16 +88,21 @@ class HFTorchCaptureBackend(CaptureBackend):
         mm = np.memmap(out_path, dtype=np.float32, mode="w+", shape=(n_prompts, n_points, n_embd))
 
         batch_buf: Optional[np.ndarray] = None
+        call_counts: dict[tuple[int, int], int] = {}
         handles: List[Any] = []
 
-        def _make_pre_hook(point_idx: int):
+        def _make_pre_hook(phys_il: int, offset: int):
             def _hook(_mod: Any, inputs: Any) -> None:
                 nonlocal batch_buf
                 h = inputs[0] if isinstance(inputs, tuple) else inputs
                 if batch_buf is not None:
                     if h.ndim == 4:
                         h = h.mean(dim=-2)
-                    batch_buf[:, point_idx, :] = h[:, -1, :].detach().float().cpu().numpy()
+                    loop_idx = call_counts.get((phys_il, offset), 0)
+                    call_counts[(phys_il, offset)] = loop_idx + 1
+                    logical_il = loop_idx * n_layer + phys_il
+                    if logical_il < n_logical:
+                        batch_buf[:, 2 * logical_il + offset, :] = h[:, -1, :].detach().float().cpu().numpy()
             return _hook
 
         for il, layer in enumerate(layers):
@@ -99,7 +115,7 @@ class HFTorchCaptureBackend(CaptureBackend):
                     if (hasattr(layer, "mlp_res_proj") or hasattr(layer, "attn_res_proj"))
                     else None
                 ) or layer
-            handles.append(pre_attn_mod.register_forward_pre_hook(_make_pre_hook(2 * il)))
+            handles.append(pre_attn_mod.register_forward_pre_hook(_make_pre_hook(il, 0)))
             mlp_mod = (
                 getattr(layer, "mlp", None)
                 or getattr(layer, "feed_forward", None)
@@ -130,7 +146,7 @@ class HFTorchCaptureBackend(CaptureBackend):
                     or mlp_mod
                 )
             if norm_mod is not None:
-                handles.append(norm_mod.register_forward_pre_hook(_make_pre_hook(2 * il + 1)))
+                handles.append(norm_mod.register_forward_pre_hook(_make_pre_hook(il, 1)))
 
         try:
             with torch.no_grad():
@@ -138,6 +154,7 @@ class HFTorchCaptureBackend(CaptureBackend):
                     batch = prompts[start : start + bsz_run]
                     bsz = len(batch)
                     batch_buf = np.zeros((bsz, n_points, n_embd), dtype=np.float32)
+                    call_counts.clear()
                     enc = tokenizer(
                         batch,
                         return_tensors="pt",

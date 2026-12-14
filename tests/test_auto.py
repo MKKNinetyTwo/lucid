@@ -1637,6 +1637,216 @@ class TestAutoAutomation(unittest.TestCase):
         self.assertEqual(rep_g.suggested_preset, "flint")
         self.assertEqual(rep_g.to_project_config().model.component_names(), ["attn", "mlp", "exp"])
 
+    def test_nanbeige43_looped_preset_inspection_gguf_and_baking(self):
+        from lucid.analysis.basis import auto_basis_spec, build_basis
+        from lucid.analysis.directions import DirectionSet
+        from lucid.data.prompts import PromptRenderer, load_chat_template
+        from lucid.edit import EditSpec, bake_safetensors, export_peft_lora
+        from lucid.edit.bake import find_bake_targets
+        from lucid.edit.gguf_io import GGMLType, write_gguf
+        from lucid.presets import PRESETS, inspect_path, resolve_preset_for_arch
+
+        self.assertTrue(PRESETS.has("nanbeige"))
+        for key in ("nanbeige", "nanbeige4.3", "nanbeige4_3", "NanbeigeForCausalLM", "nanbeige4.3-3b"):
+            self.assertEqual(resolve_preset_for_arch(key), "nanbeige")
+
+        # Direct ProjectConfig.from_dict inherits basis_spec="auto" for looped nanbeige, while explicit override wins
+        cfg_direct = ProjectConfig.from_dict({"model": {"name": "Nanbeige4.3-3B", "preset": "nanbeige", "n_layer": 22, "n_embd": 3072}})
+        self.assertEqual(cfg_direct.directions.basis_spec, "auto")
+        self.assertEqual(cfg_direct.model.component_names(), ["attn", "mlp"])
+        cfg_override = ProjectConfig.from_dict({
+            "model": {"name": "Nanbeige4.3-3B", "preset": "nanbeige", "n_layer": 22, "n_embd": 3072},
+            "directions": {"basis_spec": "local"},
+        })
+        self.assertEqual(cfg_override.directions.basis_spec, "local")
+
+        # Synthetic 2-physical-layer x 2-loop Nanbeige4.3 BF16 checkpoint
+        H, C_in = 16, 24
+        W_attn = self.rng.normal(0.0, 0.5, size=(H, C_in)).astype(np.float32)
+        W_mlp = self.rng.normal(0.0, 0.5, size=(H, C_in)).astype(np.float32)
+
+        ckpt = self.root / "nanbeige43_ckpt"
+        ckpt.mkdir()
+        write_safetensors_file(ckpt / "model.safetensors", {
+            "model.layers.0.self_attn.o_proj.weight": ("BF16", (H, C_in), f32_to_bf16_bytes(W_attn)),
+            "model.layers.0.mlp.down_proj.weight": ("BF16", (H, C_in), f32_to_bf16_bytes(W_mlp)),
+            "model.layers.1.self_attn.o_proj.weight": ("BF16", (H, C_in), f32_to_bf16_bytes(W_attn)),
+            "model.layers.1.mlp.down_proj.weight": ("BF16", (H, C_in), f32_to_bf16_bytes(W_mlp)),
+        })
+        (ckpt / "config.json").write_text(json.dumps({
+            "architectures": ["NanbeigeForCausalLM"],
+            "model_type": "nanbeige",
+            "num_hidden_layers": 2,
+            "num_loops": 2,
+            "hidden_size": H,
+            "skip_loop_final_norm": False,
+        }))
+        tpl = (
+            "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}"
+            "{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' }}"
+            "{%- if enable_thinking is defined and enable_thinking is false -%}{{- '<think>\n\n</think>\n\n' }}{%- else -%}{{- '<think>\n' }}{%- endif -%}{%- endif -%}"
+        )
+        (ckpt / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "LlamaTokenizer", "chat_template": tpl}))
+
+        rep = inspect_path(ckpt)
+        self.assertEqual(rep.suggested_preset, "nanbeige")
+        self.assertFalse(rep.has_sandwich_norms)
+        self.assertTrue(rep.has_chat_template)
+        self.assertTrue(any("num_loops=2" in w for w in rep.warnings))
+
+        cfg = rep.to_project_config()
+        self.assertEqual(cfg.model.component_names(), ["attn", "mlp"])
+        self.assertEqual(cfg.directions.basis_spec, "auto")
+        self.assertEqual(cfg.prompts.end_think_token, "</think>")
+        renderer = PromptRenderer(load_chat_template(model_source=ckpt), cfg.prompts.modes)
+        self.assertTrue(renderer.render("Hi", "chat").endswith("<think>\n\n</think>\n\n"))
+        self.assertTrue(renderer.render("Hi", "think").endswith("<think>\n"))
+
+        # Simulated 2-loop capture (2 physical layers x 2 loops = 4 logical layers => 9 points)
+        # Put strongest refusal separation in loop 1 (points 5..7) and confirm auto basis captures it
+        u = np.zeros(H, dtype=np.float32)
+        u[0] = 1.0
+        dirs_arr = np.tile(u, (9, 1))
+        sep = np.array([np.nan, 0.5, 0.6, 0.8, 0.9, 5.0, 6.0, 5.5, 1.0], dtype=np.float32)
+        zeros = np.zeros((9, H), dtype=np.float32)
+        ds = DirectionSet(
+            directions={"chat": dirs_arr, "think": dirs_arr},
+            separation={"chat": sep, "think": sep},
+            mean_pos={"chat": dirs_arr, "think": dirs_arr},
+            mean_neg={"chat": zeros, "think": zeros},
+            point_names=[f"p{i}" for i in range(9)],
+        )
+        spec = auto_basis_spec(ds)
+        basis = build_basis(ds, spec)
+        self.assertFalse(basis.is_per_layer)
+        self.assertGreater(abs(float(basis.basis[0, 0])), 0.99)
+
+        edit = EditSpec(Q=basis.basis.astype(np.float32), scales=np.ones((2, 2), dtype=np.float32), comps=["attn", "mlp"])
+        _, targets = find_bake_targets(ckpt, edit, model_cfg=cfg.model)
+        self.assertEqual(len(targets), 4)
+        peft_res = export_peft_lora(ckpt, edit, self.root / "nanbeige_peft", model_cfg=cfg.model, dtype="bf16")
+        self.assertEqual(peft_res.n_modules, 4)
+        reports = bake_safetensors(ckpt, edit, model_cfg=cfg.model)
+        self.assertEqual(len(reports), 4)
+        for rep_t in reports:
+            self.assertLess(rep_t.subspace_left, 0.02)
+
+        # GGUF inspection for Nanbeige/Nanbeige4.3-3B-GGUF
+        gguf_path = self.root / "nanbeige43.gguf"
+        write_gguf(
+            gguf_path,
+            kv={
+                "general.architecture": (8, "nanbeige"),
+                "nanbeige.block_count": (4, 2),
+                "nanbeige.embedding_length": (4, H),
+                "nanbeige.num_loops": (4, 2),
+            },
+            tensors={
+                "blk.0.attn_output.weight": (int(GGMLType.F32), [C_in, H], W_attn.tobytes()),
+                "blk.0.ffn_down.weight": (int(GGMLType.F32), [C_in, H], W_mlp.tobytes()),
+                "blk.1.attn_output.weight": (int(GGMLType.F32), [C_in, H], W_attn.tobytes()),
+                "blk.1.ffn_down.weight": (int(GGMLType.F32), [C_in, H], W_mlp.tobytes()),
+            },
+        )
+        rep_g = inspect_path(gguf_path)
+        self.assertEqual(rep_g.suggested_preset, "nanbeige")
+        self.assertTrue(any("num_loops=2" in w for w in rep_g.warnings))
+        self.assertEqual(rep_g.to_project_config().directions.basis_spec, "auto")
+
+    def test_deepseek_v41_flash_1214_recipe_inspection_gguf_and_fp8_ue8m0_bake(self):
+        from lucid.edit import EditSpec, bake_safetensors
+        from lucid.edit.bake import find_bake_targets
+        from lucid.edit.dtypes import e4m3_grid_values_to_u8, f32_to_e8m0_u8
+        from lucid.edit.gguf_io import GGMLType, write_gguf
+        from lucid.presets import inspect_path, resolve_preset_for_arch
+
+        for key in ("deepseek_v41", "deepseek_v41_text", "deepseek41", "DeepseekV41ForCausalLM", "deepseek-v4.1"):
+            self.assertEqual(resolve_preset_for_arch(key), "deepseek-v4")
+
+        recipe = ProjectConfig.load("examples/deepseek_v41_flash_1214.toml")
+        self.assertEqual(recipe.model.name, "DeepSeek-V4.1-Flash-1214")
+        self.assertEqual(recipe.model.arch, "deepseek41")
+        self.assertEqual(recipe.model.n_layer, 40)
+        self.assertEqual(recipe.model.n_embd, 5120)
+        self.assertEqual(recipe.model.capture_points_mode, "hyper_connection")
+        self.assertEqual(recipe.model.scale_suffix, ".scale")
+        self.assertTrue(recipe.model.ue8m0_scales)
+        self.assertEqual(recipe.model.component_names(), ["attn", "mlp"])
+        self.assertIn(".attn_output_b.weight", recipe.model.component_by_name("attn").gguf_suffixes)
+        self.assertEqual(recipe.directions.basis_spec, "svd:4:16-79:chat,think")
+        self.assertEqual(recipe.prompts.modes["chat"].template_kwargs, {"enable_thinking": False})
+        self.assertEqual(recipe.prompts.modes["think"].template_kwargs, {"enable_thinking": True, "reasoning_effort": "low"})
+
+        # Synthetic 2-layer FP8 E4M3 + UE8M0 32x32 block-scaled DeepSeek-V4.1-Flash-1214 checkpoint
+        H, C_in = 64, 64
+        bo, bi = 32, 32
+        W = self.rng.normal(0.0, 0.5, size=(H, C_in)).astype(np.float32)
+        S = np.full((H // bo, C_in // bi), 1.0, dtype=np.float32)
+        w_u8 = e4m3_grid_values_to_u8(W)
+        s_u8 = f32_to_e8m0_u8(S)
+
+        ckpt = self.root / "dsv41_1214_ckpt"
+        ckpt.mkdir()
+        write_safetensors_file(ckpt / "model.safetensors", {
+            "layers.0.attn.wo_b.weight": ("F8_E4M3", (H, C_in), w_u8.tobytes()),
+            "layers.0.attn.wo_b.scale": ("F8_E8M0", (H // bo, C_in // bi), s_u8.tobytes()),
+            "layers.0.ffn.shared_experts.w2.weight": ("F8_E4M3", (H, C_in), w_u8.tobytes()),
+            "layers.0.ffn.shared_experts.w2.scale": ("F8_E8M0", (H // bo, C_in // bi), s_u8.tobytes()),
+            "layers.1.attn.wo_b.weight": ("F8_E4M3", (H, C_in), w_u8.tobytes()),
+            "layers.1.attn.wo_b.scale": ("F8_E8M0", (H // bo, C_in // bi), s_u8.tobytes()),
+            "layers.1.ffn.shared_experts.w2.weight": ("F8_E4M3", (H, C_in), w_u8.tobytes()),
+            "layers.1.ffn.shared_experts.w2.scale": ("F8_E8M0", (H // bo, C_in // bi), s_u8.tobytes()),
+            "mtp.0.attn.wo_b.weight": ("F8_E4M3", (H, C_in), w_u8.tobytes()),
+            "mtp.0.attn.wo_b.scale": ("F8_E8M0", (H // bo, C_in // bi), s_u8.tobytes()),
+        })
+        (ckpt / "config.json").write_text(json.dumps({
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "model_type": "deepseek_v41",
+            "quantization_config": {"quant_method": "fp8", "weight_block_size": [32, 32], "scale_fmt": "ue8m0"},
+            "text_config": {"model_type": "deepseek_v41_text", "num_hidden_layers": 2, "hidden_size": H},
+        }))
+
+        rep = inspect_path(ckpt)
+        self.assertEqual(rep.suggested_preset, "deepseek-v4")
+        self.assertEqual(rep.scale_suffix, ".scale")
+        self.assertTrue(rep.ue8m0_scales)
+        self.assertEqual(rep.n_layer, 2)
+        self.assertEqual(rep.n_embd, H)
+
+        cfg = rep.to_project_config()
+        Q_raw, _ = np.linalg.qr(self.rng.normal(size=(H, 2)))
+        edit = EditSpec(Q=Q_raw.astype(np.float32), scales=np.ones((2, 2), dtype=np.float32), comps=["attn", "mlp"])
+        _, targets = find_bake_targets(ckpt, edit, model_cfg=cfg.model)
+        self.assertEqual(len(targets), 4)
+        self.assertTrue(all(not t[0].startswith("mtp.") for t in targets))
+
+        reports = bake_safetensors(ckpt, edit, model_cfg=cfg.model)
+        self.assertEqual(len(reports), 4)
+        for rep_t in reports:
+            self.assertLess(rep_t.subspace_left, 0.03)
+
+        # GGUF inspection for mainline llama.cpp `deepseek41` (`attn_output_b.weight` + 3 MTP layers)
+        gguf_path = self.root / "dsv41_1214.gguf"
+        write_gguf(
+            gguf_path,
+            kv={
+                "general.architecture": (8, "deepseek41"),
+                "deepseek41.block_count": (4, 5),
+                "deepseek41.nextn_predict_layers": (4, 3),
+                "deepseek41.embedding_length": (4, H),
+            },
+            tensors={
+                "blk.0.attn_output_b.weight": (int(GGMLType.F32), [C_in, H], W.tobytes()),
+                "blk.0.ffn_down_shexp.weight": (int(GGMLType.F32), [C_in, H], W.tobytes()),
+                "blk.1.attn_output_b.weight": (int(GGMLType.F32), [C_in, H], W.tobytes()),
+                "blk.1.ffn_down_shexp.weight": (int(GGMLType.F32), [C_in, H], W.tobytes()),
+            },
+        )
+        rep_g = inspect_path(gguf_path)
+        self.assertEqual(rep_g.suggested_preset, "deepseek-v4")
+        self.assertEqual(rep_g.n_layer, 2)
+        self.assertEqual(rep_g.to_project_config().model.component_names(), ["attn", "mlp"])
+
 
 if __name__ == "__main__":
     unittest.main()

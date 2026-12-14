@@ -284,10 +284,16 @@ class ProjectConfig:
         if preset_name:
             judge_raw = apply_preset_to_judge_dict(preset_name, judge_raw)
 
+        directions_raw = dict(data.get("directions", {}))
+        if preset_name and "basis_spec" not in directions_raw:
+            from lucid.presets.models import PRESETS
+            if PRESETS.has(preset_name) and PRESETS.get(preset_name).default_basis_spec:
+                directions_raw["basis_spec"] = PRESETS.get(preset_name).default_basis_spec
+
         return cls(
             model=model,
             prompts=prompts,
-            directions=DirectionConfig(**data.get("directions", {})),
+            directions=DirectionConfig(**directions_raw),
             judge=JudgeConfig(**judge_raw),
             search=SearchConfig(**data.get("search", {})),
             verify=VerifyConfig(**data.get("verify", {})),

@@ -30,6 +30,7 @@ class ArchPreset:
     index_filename: Optional[str] = None
     scale_suffix: Optional[str] = None
     ue8m0_scales: Optional[bool] = None
+    default_basis_spec: Optional[str] = None
 
 
 PRESETS: Registry[ArchPreset] = Registry("preset")
@@ -237,13 +238,13 @@ PRESETS.register("bailingmoe3", ArchPreset(
 
 PRESETS.register("deepseek-v4", ArchPreset(
     name="deepseek-v4",
-    arch="deepseek-v4",
-    description="DeepSeek-V4.1 MoE with FP8 UE8M0 32x32 block scales (attn.wo_b + shared_experts.w2)",
+    arch="deepseek41",
+    description="DeepSeek-V4.1 MoE with 4-stream hyper-connections, Engram, and FP8 UE8M0 32x32 block scales (attn.wo_b + shared_experts.w2)",
     components=[
         {
             "name": "attn",
             "label": "attn wo_b",
-            "gguf_suffixes": [".attn_output.weight"],
+            "gguf_suffixes": [".attn_output_b.weight", ".attn_output.weight"],
             "safetensors_patterns": [r"^layers\.(\d+)\.attn\.wo_b\.weight$"],
         },
         {
@@ -253,6 +254,12 @@ PRESETS.register("deepseek-v4", ArchPreset(
             "safetensors_patterns": [r"^layers\.(\d+)\.ffn\.(?:shared_experts\.w2|w2)\.weight$"],
         },
     ],
+    capture_points_mode="hyper_connection",
+    end_think_token="</think>",
+    default_modes={
+        "chat": {"template_kwargs": {"enable_thinking": False}},
+        "think": {"template_kwargs": {"enable_thinking": True}},
+    },
     scale_suffix=".scale",
     ue8m0_scales=True,
 ))
@@ -817,6 +824,22 @@ PRESETS.register("flint", ArchPreset(
     },
 ))
 
+PRESETS.register("nanbeige", ArchPreset(
+    name="nanbeige",
+    arch="nanbeige",
+    description="Nanbeige 4.3 looped Transformer (Nanbeige4.3-3B: 22 physical layers x 2 loops, BF16/FP8/GGUF)",
+    components=[
+        _std_attn(label="self_attn o_proj (shared across loops)"),
+        _std_mlp(label="mlp down_proj (shared across loops)"),
+    ],
+    end_think_token="</think>",
+    default_modes={
+        "chat": {"template_kwargs": {"enable_thinking": False}},
+        "think": {"template_kwargs": {"enable_thinking": True}},
+    },
+    default_basis_spec="auto",
+))
+
 ARCH_TO_PRESET: Dict[str, str] = {
     # Llama & standard HF dense/VLM families
     "llama": "llama",
@@ -912,6 +935,14 @@ ARCH_TO_PRESET: Dict[str, str] = {
     "deepseek_v2": "deepseek",
     "deepseek_v3": "deepseek",
     "deepseek_v32": "deepseek",
+    "deepseek_v4": "deepseek-v4",
+    "deepseek_v41": "deepseek-v4",
+    "deepseek_v41_text": "deepseek-v4",
+    "deepseek4": "deepseek-v4",
+    "deepseek41": "deepseek-v4",
+    "deepseek-v41": "deepseek-v4",
+    "deepseek-v4.1": "deepseek-v4",
+    "deepseekv41forcausallm": "deepseek-v4",
     "deepseek_vl": "deepseek",
     "deepseek_vl_v2": "deepseek",
     "kimi_k2": "deepseek",
@@ -1070,6 +1101,15 @@ ARCH_TO_PRESET: Dict[str, str] = {
     "flintforcausallm": "flint",
     "flint-v1": "flint",
     "flint-v1.1": "flint",
+    # Nanbeige 4.3 looped Transformer
+    "nanbeige": "nanbeige",
+    "nanbeige4": "nanbeige",
+    "nanbeige4_3": "nanbeige",
+    "nanbeige4.3": "nanbeige",
+    "nanbeige43": "nanbeige",
+    "nanbeigeforcausallm": "nanbeige",
+    "nanbeige4.3-3b": "nanbeige",
+    "nanbeige4_3_3b": "nanbeige",
 }
 
 
@@ -1224,7 +1264,9 @@ class InspectionReport:
             ue8m0_scales=self.ue8m0_scales,
         )
         cfg = ProjectConfig(model=model, prompts=prompts, judge=judge)
-        cfg.directions.basis_spec = "local"
+        cfg.directions.basis_spec = (
+            preset.default_basis_spec if (preset is not None and preset.default_basis_spec) else "local"
+        )
         return cfg
 
 
@@ -1280,7 +1322,7 @@ def inspect_gguf(path: str | Path) -> InspectionReport:
             continue
         il, rest = int(m.group(1)), m.group(2)
         max_blk = max(max_blk, il)
-        if rest in ("attn_output.weight", "ssm_out.weight", "shortconv.out_proj.weight"):
+        if rest in ("attn_output.weight", "attn_output_b.weight", "ssm_out.weight", "shortconv.out_proj.weight"):
             detected.setdefault("attn", []).append(name)
             if not n_embd and len(ne) >= 2:
                 n_embd = int(ne[1])
@@ -1302,6 +1344,12 @@ def inspect_gguf(path: str | Path) -> InspectionReport:
     if suggested is None and "exp" in detected and "mlp" not in detected and "rup" not in detected:
         suggested = "mixtral"
     warnings: List[str] = []
+    num_loops = int(kv.get(f"{arch}.num_loops") or 1)
+    if num_loops > 1:
+        warnings.append(
+            f"Looped Transformer detected (num_loops={num_loops}): {n_layer} physical layers run {n_layer * num_loops} "
+            f"logical steps; using global SVD basis ('auto') across all loop passes."
+        )
     if has_post_attn and has_post_ffw:
         warnings.append("Detected post_attention_norm + post_ffw_norm (sandwich norms): enable use_post_norm_gains=True.")
     if "exp" in detected and "mlp" not in detected and "rup" not in detected:
@@ -1460,6 +1508,8 @@ def inspect_safetensors_dir(model_dir: str | Path) -> InspectionReport:
             suggested = "qwen4-moe"
         elif has_softmax_offset:
             suggested = "flint"
+        elif int(text_cfg.get("num_loops") or cfg_json.get("num_loops") or 1) > 1:
+            suggested = "nanbeige"
         elif any("w2_weight" in s for s in detected.get("exp", [])):
             suggested = "inkling2_loop"
         elif any("wo_b" in s for s in detected.get("attn", [])):
@@ -1496,6 +1546,12 @@ def inspect_safetensors_dir(model_dir: str | Path) -> InspectionReport:
             suggested = "olmoe"
 
     warnings: List[str] = []
+    num_loops = int(text_cfg.get("num_loops") or cfg_json.get("num_loops") or 1)
+    if num_loops > 1:
+        warnings.append(
+            f"Looped Transformer detected (num_loops={num_loops}): {n_layer} physical layers run {n_layer * num_loops} "
+            f"logical steps; using global SVD basis ('auto') across all loop passes."
+        )
     if has_post_attn and has_post_ffw:
         warnings.append("Detected sandwich post-norms: enable use_post_norm_gains=True.")
     if "F8_E4M3" in dtypes:
